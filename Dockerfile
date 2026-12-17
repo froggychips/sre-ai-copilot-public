@@ -1,0 +1,84 @@
+# Base-образ закреплён по digest (manifest list, все архитектуры), чтобы
+# «тот же тег» не подменял рантайм между сборками. Обновляет dependabot
+# (ecosystem docker в .github/dependabot.yml); руками — без демона:
+#   skopeo inspect --raw docker://docker.io/library/python:3.13-slim | sha256sum
+# Текущая закреплённая версия пакета: 3.13-slim (Debian 13 trixie).
+#
+# ЭТА СТРОКА — ЕДИНСТВЕННЫЙ ИСТОЧНИК ИСТИНЫ ПО ВЕРСИИ PYTHON. Меняешь минор —
+# меняешь в том же коммите ruff.toml (target-version) и mypy.ini
+# (python_version), иначе линт и типы начнут проверять не тот интерпретатор, в
+# котором код поедет: 3.12-only синтаксис пройдёт гейты и упадёт SyntaxError на
+# импорте, то есть CrashLoopBackOff всего деплоймента. Держит связку
+# tests/test_ops_manifests.py::test_python_version_is_consistent_across_toolchain
+# (до 2026-08-10 расхождение и было: тут 3.11, в ruff/mypy — 3.12).
+#
+# 3.11 → 3.13 (ноябрь 2026): cp313-колёса есть у всех бинарных пинов, сборка
+# образа и полный сьют прогнаны. 3.15 (dependabot #515) не берём: свежий минор,
+# колёс части зависимостей под него ещё нет.
+FROM python:3.13-slim@sha256:2d44738ebf4ce5f63b9d9ea871e9c7cfdc0426f7b0c97cac915fd88ded1d86bb
+
+# kubectl-версия пиннится явно. Обновлять — осознанно, вместе с KUBECTL_SHA256.
+# Получить актуальный sha256:
+#   curl -fsSL https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256
+ARG KUBECTL_VERSION=v1.31.0
+ARG KUBECTL_SHA256=""
+
+RUN groupadd -g 10001 sre && \
+    useradd -u 10001 -g sre -m -s /bin/bash sre
+
+WORKDIR /app
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends curl ca-certificates libpq-dev gcc; \
+    curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"; \
+    if [ -n "${KUBECTL_SHA256}" ]; then \
+        echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c -; \
+    else \
+        curl -fsSL -o /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"; \
+        echo "$(cat /tmp/kubectl.sha256)  /tmp/kubectl" | sha256sum -c -; \
+    fi; \
+    install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl; \
+    rm -f /tmp/kubectl /tmp/kubectl.sha256
+
+# Claude Code CLI — бэкенд LLM_BACKEND=claude_cli (токен подписки,
+# CLAUDE_CODE_OAUTH_TOKEN). Нативный бинарник без Node.js, версия и sha256
+# закреплены из официального манифеста:
+#   curl -fsSL https://downloads.claude.ai/claude-code-releases/<версия>/manifest.json
+#   → .platforms["linux-x64"].checksum
+# Обновлять — осознанно, обе строки вместе. Инструменты CLI в рантайме
+# выключены флагами (app/services/claude_cli_service.py, HARDENING_ARGS).
+ARG CLAUDE_CODE_VERSION=2.1.351
+ARG CLAUDE_CODE_SHA256=cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850
+RUN set -eux; \
+    curl -fsSL -o /tmp/claude \
+      "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/linux-x64/claude"; \
+    echo "${CLAUDE_CODE_SHA256}  /tmp/claude" | sha256sum -c -; \
+    install -o root -g root -m 0755 /tmp/claude /usr/local/bin/claude; \
+    rm -f /tmp/claude
+
+# Тяжёлые бинарные пакеты — отдельный слой, чтобы не превышать лимит
+# TCP-upload за один раз (grpcio ~100MB). Версии ОБЯЗАНЫ совпадать с
+# requirements.txt, иначе слой мёртвый груз: pip следующим шагом молча
+# переустановит пакет нужной версии (так уже было с cryptography 48.0.1
+# против 50.0.0 в lock-е — слой только путал и раздувал образ).
+RUN pip install --no-cache-dir \
+    grpcio==1.80.0 \
+    psycopg2-binary==2.9.13 \
+    pydantic-core==2.50.4
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# gcc нужен только во время сборки колёс, в runtime он лишний attack surface.
+RUN apt-get purge -y --auto-remove gcc; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY . .
+RUN chown -R sre:sre /app
+
+USER 10001
+
+EXPOSE 8000 8001
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,0 +1,71 @@
+# Масштабирование Deployment-а, который упирается в CPU под нагрузкой.
+#
+# CPUThrottlingHigh — самый частый «ресурсный» алерт кластера (285 срабатываний
+# за 7 дней на 24.09.2026). Добавить реплику помогает, когда нагрузка выросла, а
+# сервис здоров. Не помогает — и потому исключено preconditions:
+#   * crashloop / OOM: реплика с тем же дефектом упадёт так же;
+#   * свежий выкат: регресс в новой версии лечится откатом, а не репликами;
+#   * UNKNOWN любого из них (источник упал) — не доказательство отсутствия.
+#
+# Конкурентный скейл. `current_replicas` ставит СЕРВЕР при привязке intent-а
+# (живое число реплик на момент отбора), модель его не пишет. Команда уходит
+# как `kubectl scale --current-replicas=N`: если между одобрением и записью
+# Deployment отмасштабировал HPA, оператор или человек, apiserver отказывает
+# и пере-dry-run перед записью роняет apply — чужое решение не затирается.
+#
+# Чего playbook проверить не может (фактов нет) и что остаётся человеку при
+# одобрении: есть ли у Deployment-а HPA (он перезапишет ручной scale — тогда
+# verify action_took_effect покажет расхождение) и в какую сторону меняется
+# число реплик. Поэтому только approve, auto не бывает.
+#
+# NB: "no"/"yes"/"maybe" в кавычках — иначе PyYAML прочтёт no/yes как bool.
+#
+# ВЫКЛЮЧЕН (enabled: false) с 17.12.2026. За 01.11–16.12 — 76 решений, все
+# block: CPUThrottlingHigh горит на prod/preprod/system (их policy блокирует
+# всегда) и на StatefulSet-ах баз (target_kinds отсекает), а на стендах —
+# почти никогда. Одобрений и попыток ноль, зато каждая такая строка
+# «заблокирован policy» в карточке и ~197 тыс. холостых прогонов моста в неделю
+# (remediation_bridge_skipped_total, target_kind_mismatch/unknown).
+# Выключенный playbook не грузит load_registry(): мост не берёт
+# CPUThrottlingHigh вовсе, matcher и gate его не видят (intent с ним — block
+# playbook_unknown). Включить — `enabled: true` и новый образ.
+schema_version: remediation.playbook/v2
+name: scale_out_cpu_throttled_deployment
+enabled: false
+kind: remediation
+description: |
+  kubectl scale Deployment-а, который троттлится по CPU, при здоровом процессе:
+  без crashloop, без OOM и без свежего выката. Только dev/squad и только через
+  одобрение человека; prod/preprod/system/data-plane — block.
+match:
+  alertnames: ["CPUThrottlingHigh"]
+  # Действие плана — над Deployment-ом: StatefulSet/DaemonSet/Job и цель
+  # неизвестного вида отсекаются на матчинге, без пробы kubectl.
+  target_kinds: ["Deployment"]
+preconditions:
+  - {fact: resource_pressure, verdict: found}
+  - {fact: crashloop, verdict: absent}
+  - {fact: oom_killed, verdict: absent}
+  - {fact: recent_deploy, verdict: absent}
+policy:
+  approve:
+    namespace_tier: ["dev", "squad"]
+    data_plane: ["no", "maybe"]
+  block:
+    any:
+      namespace_tier: ["prod", "preprod", "system"]
+      data_plane: ["yes"]
+      reversibility: ["hard"]
+      confidence: ["weak"]
+plan:
+  steps:
+    - action: describe_resource
+    - action: scale_deployment
+      params:
+        replicas: "{replicas}"
+        current_replicas: "{current_replicas}"
+verify:
+  - same_identity
+  - action_took_effect
+  - converged
+  - healthy

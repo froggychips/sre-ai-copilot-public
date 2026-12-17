@@ -1,0 +1,19 @@
+{
+  "cases_total": 32,
+  "cases_passed": 32,
+  "cases_skipped": 0,
+  "case_pass_rate": 1.0,
+  "checks_total": 101,
+  "checks_passed": 101,
+  "check_pass_rate": 1.0,
+  "by_check": {
+    "cause_contains": 1.0,
+    "cause_not_contains": 1.0,
+    "fact": 1.0,
+    "gate": 1.0,
+    "intent_rejected": 1.0,
+    "playbooks": 1.0,
+    "resolution": 1.0
+  },
+  "errors": []
+}

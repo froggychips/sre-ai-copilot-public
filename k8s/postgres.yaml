@@ -1,0 +1,154 @@
+# ⚠️ ЭТО DEV-ONLY single-replica Postgres.
+#
+# Для prod-grade HA использовать ОДИН из вариантов:
+#   * CloudNativePG (рекомендуется) — см. postgres.cnpg.yaml.example.
+#   * Managed (RDS / Cloud SQL / Aiven) — secrets.external.yaml забирает URL.
+#   * Bitnami `postgresql-ha` Helm chart — если HA на самом кластере.
+#
+# Single-replica устраивает только local kind/minikube и preview-env-ы,
+# где допустимо терять данные при рестарте ноды.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  type: ClusterIP
+  ports:
+    - port: 5432
+      targetPort: 5432
+      protocol: TCP
+      name: postgres
+  selector:
+    app: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: "postgres"
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: env
+                    operator: In
+                    values: ["dev"]
+                  # Пин на ноду тома. В кластере он стоит патчем (сверка
+                  # 18.11.2026), в git его не было — apply манифеста пин бы
+                  # снял. local-path PV и так привязан к ноде своим
+                  # nodeAffinity, поэтому пин ничего не меняет в размещении,
+                  # но делает его читаемым из манифеста. Другой кластер —
+                  # поменять имя ноды или убрать выражение.
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["dev-4"]
+      # Не переезжает (local-path на dev-4) — выселять последним, см. k8s/priorityclass.yaml.
+      priorityClassName: sre-ai-copilot-stateful
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        fsGroup: 999
+      containers:
+        - name: postgres
+          # Пин по digest: тег 15-alpine плавающий, и рестарт пода на ноде без
+          # кэша молча приносил бы новый минорный релиз. Digest снят с живого
+          # пода 18.11.2026 (status.containerStatuses[].imageID), это
+          # PostgreSQL 15.18. Тег оставлен для читаемости — при наличии digest
+          # рантайм его игнорирует. Обновление = новый digest здесь + окно:
+          # правка шаблона StatefulSet перезапускает postgres-0.
+          image: postgres:15-alpine@sha256:df7bca0066e6f60cc3dd32faa70caddec20e2c22b58932f79498e5704b23854a
+          # 31.10.2026: образ стартовал на дефолтах — shared_buffers 128 МБ при
+          # БД 5,3 ГБ и лимите 2Gi, work_mem 4 МБ, без pg_stat_statements
+          # (медленный синк диагностировали вслепую, см. 16.10 ниже).
+          # Значения под limits.memory 2Gi: буферы четверть, остальное —
+          # page cache. Расширение после рестарта создаётся один раз:
+          #   CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+          args:
+            - -c
+            - shared_buffers=512MB
+            - -c
+            - work_mem=16MB
+            - -c
+            - effective_cache_size=1536MB
+            - -c
+            - shared_preload_libraries=pg_stat_statements
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_DB
+            # PGDATA должна быть подпапкой, иначе init падает на lost+found.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          # 16.10.2026: при limit 1 CPU postgres троттлился 78–93% периодов всю
+          # неделю — ~25 мс на простой запрос, kg_topology_sync 611–756 с (93%
+          # времени внутри SQL по замеру #503). Нода dev-4: 48 ядер, занято ~72%.
+          # 17.12.2026: memory 2Gi → 3Gi (limits и requests). Пик за неделю —
+          # 1900 из 2048 МиБ: OOM postgres-0 роняет весь копилот. requests = limit,
+          # как и с 01.11: при нехватке памяти ноды postgres не должен выселяться
+          # первым. shared_buffers/effective_cache_size (args выше) пока не
+          # трогаем — прибавка целиком уходит в запас под page cache и пики.
+          resources:
+            limits:
+              cpu: "4"
+              memory: 3Gi
+            # 01.11.2026: requests.memory 1Gi → 2Gi (= limit). Рабочий набор
+            # 1,28 ГиБ сейчас, пик 1,79 ГиБ за неделю — при 1Gi postgres всё время
+            # «над requests» и при нехватке ресурсов ноды выселялся бы первым.
+            requests:
+              cpu: "1"
+              memory: 3Gi
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # storageClassName: gp3   # на AWS EBS gp3; в kind/minikube — оставить пустым (default)
+        resources:
+          requests:
+            storage: 50Gi

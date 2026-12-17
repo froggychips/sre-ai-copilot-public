@@ -1,0 +1,59 @@
+id: 031_netpol_deny_after_policy_change
+title: сквад ловит connection refused через 40 минут после смены Log→Deny в GlobalNetworkPolicy
+source: synthetic     # сценарий TICKET-19727: этап «Deny по классам» после наблюдения в Log
+llm: false
+incident:
+  incident_id: golden-031
+  severity: warning
+  status: firing
+  summary: Pod api-7f9c-q2w8e crash-looping in squad-12-shared
+  description: CrashLoopBackOff
+  namespace: squad-12-shared
+  labels:
+    alertname: KubePodCrashLooping
+    severity: warning
+    namespace: squad-12-shared
+    pod: api-7f9c-q2w8e
+    service: api
+  annotations:
+    description: CrashLoopBackOff
+  starts_at: "2026-12-22T10:00:00Z"
+  ends_at: null
+  generator_url: null
+  raw: {}
+context:
+  incident_starts_at: "2026-12-22T10:00:00Z"
+  logs_summary: |
+    Unhandled exception: Npgsql.NpgsqlException: Failed to connect to preprod db
+    System.Net.Sockets.SocketException (111): Connection refused
+  netpol_window_min: 120
+  netpol_namespaces: [squad-12-shared, squad-12-island1]
+  netpol_changes:
+    - ts: "2026-12-22T09:20:00+00:00"
+      kind: GlobalNetworkPolicy
+      namespace: ""
+      name: ticket-19727-squad-egress
+      change: updated
+      effect: deny
+      order: 98
+      actions: [Deny]
+      new_namespace: false
+      summary:
+        kind: GlobalNetworkPolicy
+        namespace: ""
+        name: ticket-19727-squad-egress
+        order: 98
+        types: [Egress]
+        actions: [Deny]
+        has_deny: true
+        log_only: false
+        ns_selector: "projectcalico.org/name starts with 'squad-'"
+        rules:
+          - dir: egress
+            action: Deny
+            peer:
+              ns_selector: "projectcalico.org/name starts with 'preprod-'"
+expect:
+  facts:
+    network_policy: true
+    oom_killed: false

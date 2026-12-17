@@ -1,0 +1,233 @@
+# NetworkPolicy для всех pod-ов sre-ai-copilot.
+#
+# ИСТОРИЯ: до 2026-08-07 селектор был `app: sre-ai-copilot`, которого нет ни
+# на одном pod-е (реальные лейблы: app=sre-ai-api / copilot-worker /
+# copilot-beat / sre-ai-migrate) — политика не выбирала НИЧЕГО и была no-op,
+# а метрики на 0.0.0.0:8001 (app/main.py прямо пишет «ограничено через
+# NetworkPolicy») стояли открытыми.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: copilot-network-policy
+  # namespace ЯВНО: без него `kubectl apply -f` кладёт политику в namespace
+  # текущего контекста. 05.09.2026 так и вышло — политика уехала в `default`
+  # (там её селектор не выбирает ничего), а в `sre-ai` осталась прежняя, и
+  # apply отрапортовал `created`, то есть успех.
+  namespace: sre-ai
+spec:
+  podSelector:
+    matchExpressions:
+    - key: app
+      operator: In
+      # copilot-executor (24.09.2026) — ему нужен тот же egress, что worker-у:
+      # kube-apiserver 6443 (kubectl), postgres, redis, Discord API 443
+      # (followup после apply). Не попав в список, он остался бы вне
+      # политики вовсе, то есть с открытым egress/ingress.
+      # copilot-worker-sync (31.10.2026) — тот же код и те же источники,
+      # что у copilot-worker (kube-apiserver, VM, Seq, TeamCity, statics),
+      # только очередь `sync`; без строки здесь он тоже был бы вне политики.
+      values: ["sre-ai-api", "copilot-worker", "copilot-worker-sync", "copilot-beat", "sre-ai-migrate", "copilot-executor"]
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  # 8000 (API): только реальные клиенты, по namespace.
+  #   monitoring — vmalertmanager постит /webhooks/alertmanager/* напрямую в
+  #                Service (HMAC у него нет, см. ALERTMANAGER_ALLOW_UNAUTHENTICATED:
+  #                граница доверия — именно это правило);
+  #   mcp        — squad-medic постит /webhooks/remediation (HMAC);
+  #   ai-reviewer-net — пересылает клики по кнопкам «Применить/Отклонить»
+  #                (/discord/interactions, подпись Ed25519 Discord): копилот
+  #                шлёт карточки тем же приложением AI Bot, и его Interactions
+  #                Endpoint — ai-reviewer (wo/ai-reviewer!11).
+  # До 23.09.2026 здесь стоял `namespaceSelector: {}` — любой namespace
+  # кластера, включая сквады с кодом из произвольных веток, то есть изоляции,
+  # на которую опирается отказ от HMAC, не было вовсе. Клиенты сверены по
+  # access-логу sre-ai-api за 5 суток: кроме этих двух — только пробы kubelet
+  # с хоста ноды, их namespaceSelector не касается. Ingress у API нет.
+  # Новый клиент API = новая строка здесь, иначе молча получит таймаут.
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: mcp
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ai-reviewer-net
+    ports:
+    - protocol: TCP
+      port: 8000
+  # 8001 (Prometheus-метрики): только scraper-ы из ns monitoring
+  # (vmagent kube-prometheus-stack). При другом имени ns — поправить.
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    ports:
+    - protocol: TCP
+      port: 8001
+  egress:
+  # DNS — без него не резолвится ни postgres, ни api.anthropic.com.
+  - ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+  # Postgres (тот же namespace).
+  - to:
+    - podSelector:
+        matchLabels:
+          app: postgres
+    ports:
+    - protocol: TCP
+      port: 5432
+  # Redis (broker/backend Celery).
+  - to:
+    - podSelector:
+        matchLabels:
+          app: redis
+    ports:
+    - protocol: TCP
+      port: 6379
+  # Statics-Postgres (statics-db-postgresql в ns statics). Отсюда
+  # `statics_service.observe_statics_version` читает номер накатанной версии
+  # статики: на нём стоит `STATICS_RESTART_ATTRIB_ENABLED` — атрибуция
+  # рестартов на накат статики вместо «сервис упал сам по себе».
+  #
+  # Прецедент 21.08.2026, тот же класс, что Seq/TeamCity ниже, только не
+  # пойманный сразу: правило на 443 statics не покрывает — соединение идёт
+  # PostgreSQL-протоколом. `kg_statics_versions_sync` крутил 3 ретрая на
+  # каждый из 4 env (66 с на прогон каждые 5 минут), возвращал
+  # `observed=0` и считался успешным. Замер 05.09.2026: ключей
+  # `statics:seen:*` в Redis нет ни одного, при этом `check_sync_lag`
+  # пятнадцатые сутки показывал `ok`.
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: statics
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: postgresql
+          app.kubernetes.io/instance: statics-db
+    ports:
+    - protocol: TCP
+      port: 5432
+  # Тот же Postgres, но так, как он прописан в конфиге сейчас: NodePort
+  # 31700 на публичном адресе (STATICS_HOST/STATICS_PORT). Правило выше
+  # его не покрывает — kube-proxy не делает DNAT для чужого node-IP, и
+  # политика видит исходный публичный адрес.
+  #
+  # Адрес фиксируется /32 намеренно: открывать 31700 в весь интернет ради
+  # одного хоста незачем. Когда STATICS_HOST переведут на внутренний
+  # `statics-db-postgresql.statics.svc:5432`, это правило удаляется целиком.
+  #
+  # Сам адрес в публичном репозитории не хранится (до 18.11.2026 лежал здесь
+  # литералом). deploy.sh подставляет его из переменной STATICS_DB_CIDR либо
+  # из ConfigMap sre-ai-copilot-site (k8s/site.yaml.example); значение `none`
+  # вырезает блок между маркерами целиком. Сырой `kubectl apply -f` этого
+  # файла API-сервер отклонит — плейсхолдер не является CIDR, — и это
+  # намеренно: молча потерянное правило уже стоило 15 суток слепого синка.
+  # >>> site:STATICS_DB_CIDR
+  - to:
+    - ipBlock:
+        cidr: STATICS_DB_CIDR_PLACEHOLDER
+    ports:
+    - protocol: TCP
+      port: 31700
+  # <<< site:STATICS_DB_CIDR
+  # Прод-ClickHouse (CHI `wo` в ns prod-analytics), HTTP 8123 —
+  # `clickhouse_service` (CH_PROD_HOST). До 20.11.2026 правила не было вовсе:
+  # CH_PROD_HOST указывал на внешний адрес с портом 8725, который не покрывает
+  # ни одно правило ниже (443 — только HTTPS), и каждый запрос копилота к
+  # аналитике уходил в таймаут — тот же класс, что statics выше. Теперь
+  # CH_PROD_HOST — clickhouse-wo.prod-analytics.svc:8123, и правило — по
+  # namespace и лейблам подов CHI, без IP.
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: prod-analytics
+      podSelector:
+        matchLabels:
+          clickhouse.altinity.com/chi: wo
+    ports:
+    - protocol: TCP
+      port: 8123
+  # Kubernetes API server (diagnostics/remediation, kg_*_sync).
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+    ports:
+    - protocol: TCP
+      port: 6443
+  # VictoriaMetrics (vmsingle...monitoring:8428) — metrics_sync, enrichment.
+  # AlertManager   (vmalertmanager...monitoring:9093) — resolve-sync.
+  # Дефолтные URL: app/config.py (VICTORIA_METRICS_URL / ALERTMANAGER_API_URL).
+  - to:
+    - namespaceSelector: {}
+    ports:
+    - protocol: TCP
+      port: 8428
+    - protocol: TCP
+      port: 9093
+  # Seq стендов (seq.<squad-ns>.svc:80 → pod ui:80) — kg_seq_logs_sync,
+  # SEQ_SQUAD_DISCOVERY_ENABLED. У squad-* namespace-ов нет общего лейбла
+  # (island-ns без лейблов вовсе), поэтому все ns, но только поды самого Seq
+  # и только порт UI/API: ingestion 5341 копайлоту не нужен.
+  - to:
+    - namespaceSelector: {}
+      podSelector:
+        matchLabels:
+          app: seq
+          release: seq
+    ports:
+    - protocol: TCP
+      port: 80
+  # Внешний HTTPS (Anthropic API, Discord, Jira, ghcr) — только публичные IP.
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+    ports:
+    - protocol: TCP
+      port: 443
+  # Свои же сервисы, доступные ТОЛЬКО через публичный VIP своего ingress:
+  # Seq (api*-prod.example.com) и TeamCity (ci...).
+  #
+  # Правило выше их не пропускает, хотя адреса публичные. Обращение к
+  # собственному VIP кластера заворачивается на месте, и DNAT подменяет
+  # получателя на приватный адрес пода ingress-контроллера — а приватные
+  # сети из ipBlock исключены. Итог: пакет уходит в DROP, соединение
+  # висит до таймаута.
+  #
+  # Прецедент 20.08.2026. Политику применили в 18:08; последняя запись
+  # kg_log_observations — 17:50. Три синка ослепли одновременно и молча:
+  # `kg_seq_logs_sync` (8 инстансов Seq → rows=0, отставание доросло до
+  # 751 минуты), `kg_nats_subjects_sync` и `deploy_stream_ingestion`
+  # (TeamCity «вернул 0 deploy-билдов за 24h»). Проверено из пода:
+  # api.anthropic.com:443 и discord.com:443 доступны, а оба публичных VIP
+  # собственного ingress — TimeoutError. То есть политика пускала воркер в
+  # любой адрес интернета и запрещала ровно свои источники данных.
+  #
+  # Селекторы вместо IP намеренно: VIP переезжают между
+  # ingress-контроллерами (у prod их пять), а метка на поде не меняется.
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: cattle-system
+      podSelector:
+        matchLabels:
+          app: ingress-prod-controller
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: infra-2
+      podSelector:
+        matchLabels:
+          app: nginx-ingress
+    ports:
+    - protocol: TCP
+      port: 443

@@ -1,0 +1,158 @@
+# Автовыдача прав записи copilot-executor новым стендам (scripts/executor_rbac_sync.py).
+#
+# Зачем. Запись executor получает по одному namespace: RoleBinding
+# `sre-ai-remediate` → SA `sre-ai-executor` на ClusterRole `sre-ai-remediate`
+# (k8s/base/rbac.yaml). Раздавал их scripts/grant_executor_squads.sh разово, и
+# стенд, созданный позже, прав не получал: 19.11.2026 привязок было 98,
+# 17.12.2026 — 10 из 107 стендов. Мост предлагал действие, а исполнить его
+# executor не мог (Forbidden).
+#
+# Что делает: раз в 15 минут создаёт недостающие RoleBinding в namespace под
+# TARGET_NS_RE (по умолчанию `squad-<N>-shared` / `squad-<N>-island<M>`).
+# Только create: не удаляет и не правит; prod/preprod/preupdate/kube/sre-ai
+# скрипт отвергает сам, что бы ни стояло в TARGET_NS_RE.
+#
+# Права SA `sre-ai-rbac-sync` — минимальные:
+#   * namespaces: list — найти стенды;
+#   * rolebindings: get/list/create — одним запросом увидеть, где привязка
+#     уже есть, и создать недостающие (update/delete нет);
+#   * clusterroles: bind ТОЛЬКО resourceNames [sre-ai-remediate] — без этого
+#     apiserver не даст создать RoleBinding на роль, правами которой SA сам не
+#     обладает (защита от эскалации). Сам SA ничего в deployments писать не
+#     может. Ограничить subjects средствами RBAC нельзя: токен этого SA
+#     позволяет привязать sre-ai-remediate кому угодно в любом namespace, —
+#     поэтому он смонтирован только в под этого CronJob-а.
+# ClusterRoleBinding на sre-ai-remediate здесь нет и быть не должно
+# (tests/test_executor_isolation.py).
+#
+# Установка (deploy.sh этот файл не применяет; образ берём у живого executor):
+#
+#   kubectl -n sre-ai create configmap executor-rbac-sync-script \
+#     --from-file=executor_rbac_sync.py=scripts/executor_rbac_sync.py \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   IMG=$(kubectl -n sre-ai get deploy copilot-executor \
+#     -o jsonpath='{.spec.template.spec.containers[0].image}')
+#   sed "s|image: \"\" *# IMAGE_PLACEHOLDER.*|image: ${IMG}|" k8s/executor-rbac-sync.yaml \
+#     | kubectl -n sre-ai apply -f -
+#   # Сухой прогон плана тем же SA:
+#   kubectl -n sre-ai create job --from=cronjob/executor-rbac-sync executor-rbac-sync-manual
+#
+# Откат: `kubectl -n sre-ai patch cronjob executor-rbac-sync -p '{"spec":{"suspend":true}}'`
+# (выданные RoleBinding остаются; снять все — scripts/grant_executor_squads.sh --revoke).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sre-ai-rbac-sync
+  namespace: sre-ai
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+automountServiceAccountToken: false
+imagePullSecrets:
+  - name: registry-secret
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sre-ai-rbac-sync
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["list"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["rolebindings"]
+  verbs: ["get", "list", "create"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["clusterroles"]
+  verbs: ["bind"]
+  resourceNames: ["sre-ai-remediate"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sre-ai-rbac-sync
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+subjects:
+- kind: ServiceAccount
+  name: sre-ai-rbac-sync
+  namespace: sre-ai
+roleRef:
+  kind: ClusterRole
+  name: sre-ai-rbac-sync
+  apiGroup: rbac.authorization.k8s.io
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: executor-rbac-sync
+  namespace: sre-ai
+  labels:
+    app: executor-rbac-sync
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: executor-rbac-sync
+        spec:
+          serviceAccountName: sre-ai-rbac-sync
+          # Токен только здесь: на уровне SA монтирование выключено.
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: sync
+            # Образ приложения (python3 + kubectl). Пустое значение — намеренно:
+            # сырой apply без подстановки API-сервер отклонит (см. шапку).
+            image: ""  # IMAGE_PLACEHOLDER
+            imagePullPolicy: IfNotPresent
+            command: ["python3", "/scripts/executor_rbac_sync.py", "--apply"]
+            env:
+            - name: TARGET_NS_RE
+              value: "^squad-[0-9]+-(shared|island[0-9]+)$"
+            - name: SA_NS
+              value: sre-ai
+            # kubectl пишет кэш discovery в $HOME/.kube: корень read-only.
+            - name: HOME
+              value: /tmp
+            securityContext:
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 64Mi
+            volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: script
+            configMap:
+              name: executor-rbac-sync-script
+          - name: tmp
+            emptyDir: {}

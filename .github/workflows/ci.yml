@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Публичный репозиторий: только GitHub-hosted раннеры, никаких секретов,
+# токен только на чтение.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d ci"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci
+      LLM_BACKEND: claude_cli
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Create venv and install dependencies
+        run: |
+          uv venv --python 3.13 .venv
+          uv pip install --python .venv/bin/python \
+            ruff==0.15.20 mypy==2.1.0 pytest==9.1.1 pytest-cov==7.1.0 \
+            pytest-asyncio==1.4.0 pytest-mock==3.15.1 bandit==1.9.4 pip-audit==2.10.1
+          uv pip install --python .venv/bin/python -r requirements.txt
+
+      - name: Ruff
+        run: .venv/bin/ruff check .
+
+      - name: Mypy
+        run: .venv/bin/mypy .
+
+      - name: Alembic migrations
+        run: .venv/bin/alembic upgrade head
+
+      - name: Tests
+        run: .venv/bin/pytest -q --cov=app --cov-fail-under=75
+
+      - name: Golden eval (replay against baseline)
+        run: .venv/bin/python scripts/eval_golden.py --mode replay --check-baseline
+
+      - name: Bandit
+        run: .venv/bin/bandit -r app -q --severity-level medium
+
+      - name: PII guard
+        run: python3 scripts/check_no_pii.py
+
+      - name: pip-audit
+        run: .venv/bin/pip-audit --strict --cache-dir "${RUNNER_TEMP}/pip-audit-cache"

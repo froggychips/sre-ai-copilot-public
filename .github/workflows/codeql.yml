@@ -1,0 +1,68 @@
+# CodeQL на self-hosted раннере.
+#
+# Почему свой workflow, а не default setup: тот запускает джобы с
+# labels=[ubuntu-latest], а аккаунт froggychips заблокирован от
+# GitHub-hosted раннеров по биллингу — прогоны падали за 4 секунды
+# ("Analyze (actions)" / "Adjust Configuration", conclusion=failure) и
+# держали master красным, приучая игнорировать статус проверок.
+# Default setup при этом надо отключить: одновременно с advanced он не
+# работает (см. README раздела Security или
+# `gh api -X DELETE repos/OWNER/REPO/code-scanning/default-setup`).
+name: CodeQL
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  schedule:
+    # Понедельник 04:00 UTC — вне рабочего окна, раннер один и его делят
+    # с CI, длинный security-скан не должен драться с прогонами PR.
+    - cron: '0 4 * * 1'
+
+jobs:
+  analyze:
+    name: Analyze
+    runs-on: ubuntu-latest
+    # Изоляция self-hosted раннера от чужого кода (security finding 19.08.2026).
+    #
+    # Раннер здесь persistent и работает под пользователем разработчика: рядом
+    # с ним лежат ~/.kube/config с доступом к прод-кластеру, ~/.ssh/id_rsa,
+    # ~/.aws/credentials и токены. Выполнить на нём PR из чужого форка —
+    # значит отдать всё это автору PR.
+    #
+    # Approval-политика (all_external_contributors) — процедурная защита: она
+    # держится на внимательности человека, нажимающего кнопку. Это условие —
+    # структурная: job с форка не стартует вовсе, независимо от того, что
+    # кто-то одобрил.
+    #
+    # Цена размена: PR из форков не получают автоматических проверок. Для
+    # репозитория, чей CI живёт на личной машине с доступом к боевому
+    # кластеру, это правильная сторона размена.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      security-events: write
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # python — код приложения; actions — сами workflow-файлы
+        # (тот же набор, что пытался анализировать default setup).
+        language: [ python, actions ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}

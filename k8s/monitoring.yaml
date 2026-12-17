@@ -1,0 +1,322 @@
+# Алертинг на сам копилот.
+#
+# ПОЧЕМУ НЕ prometheus-rules.yaml. Тот файл лежит в репо с 2026-05 и в
+# кластере не применён ни разу: `kubectl get vmrule -A` — 61 правило и ни
+# одного про sre-ai. Кластер живёт на VictoriaMetrics, где правила описывает
+# VMRule, а не PrometheusRule — то есть даже применённый, тот файл был бы
+# подобран только при включённом prometheusRulesConverter.
+#
+# Вдобавок он говорит не о том: восемь правил из одиннадцати про LLM
+# (`llm_request_duration_seconds`), а LLM-пайплайн выключен флагом
+# `LLM_PIPELINE_ENABLED=false` и метрик не отдаёт. Ни одно из его правил не
+# поймало бы находки 05.09.2026 — мёртвый пятнадцать суток источник statics,
+# 96 недоставленных алертов в сутки и чистку графа, заблокированную
+# собственным порогом.
+#
+# Здесь — правила по тем сигналам, которые копилот действительно отдаёт.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: sre-ai-copilot
+  namespace: sre-ai
+  # Лейблов-селекторов намеренно нет: у VMAlert этого кластера
+  # `selectAllByDefault: true` и оба селектора пустые — он берёт все VMRule
+  # во всех namespace. Ставить `release: prometheus` «на всякий случай»
+  # вредно: этот лейбл в Game уже цеплял чужие объекты при uninstall.
+spec:
+  groups:
+  - name: sre-ai-copilot.self-health
+    rules:
+    # Самое важное правило файла: оно ловит остановку САМИХ проверок.
+    # Без него мёртвый watchdog неотличим от здоровой системы — ровно то,
+    # из-за чего sync_lag пятнадцать суток показывал `ok` на источнике,
+    # которого не было.
+    - alert: CopilotSelfHealthStale
+      expr: |
+        time() - copilot_self_health_last_run_timestamp > 3600
+      for: 15m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "self-health копилота не обновлялся {{ $value | humanizeDuration }}"
+        description: >-
+          Задача `kg_self_health_check` ходит каждые 30 минут и кладёт снимок
+          в Redis. Снимок не обновляется — проверки не идут, и любое их
+          заключение сейчас устарело.
+
+    # Отсутствие метрики — тоже сигнал: снимка нет вовсе (задача не ходила
+    # ни разу с рестарта Redis) либо экспортёр не подключился.
+    - alert: CopilotSelfHealthAbsent
+      expr: absent(copilot_self_health_last_run_timestamp)
+      for: 30m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "копилот не отдаёт self-health вообще"
+        description: >-
+          Метрики copilot_self_health_last_run_timestamp нет полчаса: либо
+          задача kg_self_health_check не отработала ни разу с рестарта Redis,
+          либо VMPodScrape не видит sre-ai-api. Проверить таргеты скрейпа
+          и `celery inspect scheduled` на copilot-beat.
+
+    - alert: CopilotSelfHealthFailing
+      expr: copilot_self_health_check_status >= 2
+      for: 30m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "проверка {{ $labels.check }} в состоянии fail"
+        description: >-
+          Полчаса в fail — это не флап источника. Разбор:
+          `kubectl -n sre-ai exec deploy/sre-ai-api -c api -- python -c
+          "from app.database import SessionLocal;
+          from app.knowledge_graph.self_health import run_self_health_checks;
+          [print(r.status, r.name, r.detail) for r in run_self_health_checks(SessionLocal())]"`
+
+    # warn держится сутки — значит это не «моргнуло», а состояние, которое
+    # никто не разбирает.
+    #
+    # severity: warning, а не info (31.10.2026). Путь enrich-and-forward
+    # info-алерты в Discord не постит — алерт горел 28 часов, API писал
+    # `enrich_forward.send_not_delivered` каждые 5–10 минут, и никто ничего
+    # не видел. С 31.10 info ещё и маршрутизируется в /store без Discord
+    # (k8s/vmalertmanagerconfig.yaml), так что warning — единственный уровень,
+    # на котором собственная тревога копилота доходит до людей.
+    - alert: CopilotSelfHealthWarnStuck
+      expr: copilot_self_health_check_status == 1
+      for: 24h
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "проверка {{ $labels.check }} сутки в warn"
+        description: >-
+          Self-health проверка `{{ $labels.check }}` держит warn больше суток —
+          это не флап, а состояние, которое никто не разбирает. Детали
+          (порог, текущее значение) — в снимке self-health: дайджест канала
+          stats или `kubectl -n sre-ai exec deploy/sre-ai-api -c api -- python -c
+          "from app.database import SessionLocal;
+          from app.knowledge_graph.self_health import run_self_health_checks;
+          [print(r.status, r.name, r.detail) for r in run_self_health_checks(SessionLocal())]"`.
+          Разбор по проверкам — docs/RUNBOOK.md, раздел «KG self-health alerts».
+
+  - name: sre-ai-copilot.availability
+    rules:
+    # Перенесено из prometheus-rules.yaml — эти четыре правила стоят на
+    # kube-state-metrics, то есть работают независимо от того, отдаёт ли
+    # копилот собственные метрики. Проверено 05.09.2026:
+    # `kube_deployment_status_replicas_available{namespace="sre-ai"}` в VM
+    # есть, три серии.
+    - alert: CopilotApiDown
+      expr: kube_deployment_status_replicas_available{namespace="sre-ai", deployment="sre-ai-api"} == 0
+      for: 5m
+      labels:
+        severity: critical
+        team: platform
+      annotations:
+        summary: "sre-ai-api: ноль доступных реплик"
+        description: >-
+          Вебхуки alertmanager'а идут прямо в этот Service — пока реплик нет,
+          обогащение алертов не происходит и события теряются безвозвратно.
+
+    - alert: CopilotWorkerDown
+      expr: kube_deployment_status_replicas_available{namespace="sre-ai", deployment="copilot-worker"} == 0
+      for: 5m
+      labels:
+        severity: critical
+        team: platform
+      annotations:
+        summary: "copilot-worker: ноль доступных реплик"
+        description: >-
+          Очередь `celery` никто не разбирает: инцидентный пайплайн,
+          минутная kg_external_probe и лёгкие синки стоят.
+
+    # Второй воркер (очередь `sync`, 31.10.2026) — одна реплика, и её
+    # остановка не видна ни по пайплайну, ни по пробе: они живут на
+    # copilot-worker. Без отдельного правила тяжёлые синки — топология,
+    # деплои из TeamCity, метрики сервисов — протухали бы молча.
+    - alert: CopilotWorkerSyncDown
+      expr: kube_deployment_status_replicas_available{namespace="sre-ai", deployment="copilot-worker-sync"} == 0
+      for: 5m
+      labels:
+        severity: critical
+        team: platform
+      annotations:
+        summary: "copilot-worker-sync: ноль доступных реплик"
+        description: >-
+          Очередь `sync` никто не разбирает: kg_topology_sync,
+          tc_deploys_to_kg, kg_metrics_sync и остальные тяжёлые синки
+          (SYNC_QUEUE_TASKS в app/workers/tasks.py) копятся в Redis и
+          умирают по expires. Граф устаревает молча.
+
+    # Нашлось тестом-инвариантом «у каждого celery-воркера есть правило
+    # Down» (tests/test_ops_manifests.py, 31.10.2026): executor один, и без
+    # него dry-run стадии пайплайна упирается в таймаут (fail-closed, кнопки
+    # Apply нет), а поставленный apply ждёт в очереди — всё это без единой
+    # ошибки. warning, не critical: пайплайн и синки живут без него.
+    - alert: CopilotExecutorDown
+      expr: kube_deployment_status_replicas_available{namespace="sre-ai", deployment="copilot-executor"} == 0
+      for: 5m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "copilot-executor: ноль доступных реплик"
+        description: >-
+          Очередь `executor` никто не разбирает: dry-run стадии пайплайна
+          упирается в EXECUTOR_DRY_RUN_TIMEOUT_SECONDS (кнопки Apply не
+          будет), нажатые apply ждут в Redis.
+
+    - alert: CopilotPodCrashLooping
+      expr: |
+        rate(kube_pod_container_status_restarts_total{namespace="sre-ai"}[15m]) > 0
+      for: 15m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "{{ $labels.pod }} перезапускается"
+        description: >-
+          У copilot-beat нет ни проб, ни трейсбека при OOM — крашлуп виден
+          только отсюда. Прецедент: 1565 рестартов за раз, лимит 128Mi не
+          вмещал import-футпринт стека.
+
+    - alert: CopilotPostgresBackupFailed
+      expr: kube_job_status_failed{namespace="sre-ai", job_name=~"postgres-backup-.+"} > 0
+      for: 5m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "бэкап sre_copilot упал"
+        description: >-
+          Job {{ $labels.job_name }} CronJob-а postgres-backup завершился с
+          ошибкой. Причина — `kubectl -n sre-ai logs job/{{ $labels.job_name }}`;
+          частое — нет места на томе бэкапа или недоступен S3.
+
+    - alert: CopilotPostgresBackupMissing
+      expr: |
+        time() - max(kube_cronjob_status_last_successful_time{namespace="sre-ai", cronjob="postgres-backup"}) > 93600
+        or absent(kube_cronjob_status_last_successful_time{namespace="sre-ai", cronjob="postgres-backup"})
+      for: 30m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "бэкапа sre_copilot нет больше суток"
+        description: >-
+          Дамп кладётся на local-path том и выгружается в S3 (секрет
+          postgres-backup-s3; без него — только локальная копия, привязанная
+          к ноде). Пропущенный бэкап — не «наверстаем завтра»: S3 хранит 7 дней.
+
+  - name: sre-ai-copilot.pipeline
+    rules:
+    # Метрика с лейблом `queue` (celery / sync / executor) и читается из
+    # Redis на скрейпе api-пода (app/metrics.py). До 31.10.2026 это был
+    # Gauge, который никто не выставлял: правило стояло на вечном нуле.
+    # `max by (queue)` — api-реплик две, обе отдают одно и то же число;
+    # без агрегации алерт дублировался бы по pod.
+    - alert: CopilotCeleryBacklog
+      expr: max by (queue) (celery_queue_length) > 100
+      for: 15m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "очередь Celery `{{ $labels.queue }}`: {{ $value }} задач"
+        description: >-
+          Воркер очереди `{{ $labels.queue }}` не успевает за расписанием:
+          часть данных графа устареет молча, без единой ошибки в логах.
+          `sync` — copilot-worker-sync (тяжёлые синки), `celery` —
+          copilot-worker (пайплайн и лёгкие задачи), `executor` —
+          copilot-executor.
+
+  - name: sre-ai-copilot.delivery
+    rules:
+    # Карточка, не дошедшая до Discord, раньше оставалась строкой лога —
+    # никто не узнавал, что алерт потерян. Считает send-путь
+    # (app/metrics.py: discord_delivery_failed_total). PATCH-и (склейка
+    # повторов, правка карточки моста, ответ на кнопку) сюда не входят:
+    # 404 на удалённое руками сообщение — штатная ситуация, их видно по
+    # самой метрике с op=~".*patch|followup".
+    - alert: CopilotDiscordDeliveryFailed
+      expr: |
+        sum by (reason, op) (
+          increase(discord_delivery_failed_total{op!~".*patch|followup"}[15m])
+        ) > 0
+      for: 0m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "Discord не принял {{ $value | humanize }} сообщ. копилота за 15 мин ({{ $labels.reason }}, {{ $labels.op }})"
+        description: >-
+          Карточки копилота не доставлены в Discord. Причина в логах api/воркера:
+          `discord.enriched_post_failed` / `discord_bot_send_failed` (тело ответа
+          Discord с именем поля), `no_webhook` — не задан DISCORD_WEBHOOK_URL,
+          `pipeline_error` — исключение в enrich-and-forward
+          (`enrich_forward.send_failed`).
+
+    # Доля неуспешных проверок после apply. Пока ремедиаций нет, правило
+    # молчит (знаменатель ноль); с первыми apply ловит playbook, который
+    # формально проходит, но не лечит.
+    - alert: CopilotRemediationVerificationFailing
+      expr: |
+        (
+          sum(increase(remediation_verification_total{outcome="failed"}[24h]))
+          /
+          sum(increase(remediation_verification_total{outcome=~"verified|failed"}[24h]))
+        ) > 0.5
+        and sum(increase(remediation_verification_total{outcome="failed"}[24h])) >= 3
+      for: 30m
+      labels:
+        severity: warning
+        team: platform
+      annotations:
+        summary: "за сутки {{ $value | humanizePercentage }} проверок ремедиаций — failed"
+        description: >-
+          Больше половины применённых ремедиаций не подтвердились verify-шагом
+          (app/remediation/verification.py). Разбор — kg_remediation_attempts
+          и раздел «Remediation verification» в docs/RUNBOOK.md.
+
+---
+# Скрейп метрик копилота.
+#
+# На 05.09.2026 в ns sre-ai не было ни одного scrape-объекта, и в
+# VictoriaMetrics отсутствовали ВСЕ метрики сервиса — включая
+# `celery_queue_length`, на которую ссылалось правило в
+# `prometheus-rules.yaml`. То есть алерт был написан на метрику, которой
+# никогда не существовало в этом кластере.
+#
+# NetworkPolicy пускает на :8001 только из ns monitoring — этот объект и
+# есть тот, ради кого правило заводили.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: sre-ai-copilot
+  namespace: sre-ai
+spec:
+  selector:
+    matchExpressions:
+    - key: app
+      operator: In
+      # beat метрик не отдаёт (сервер поднимает только api), но перечисляем
+      # его явно: молчащий таргет в списке честнее отсутствия строки, из
+      # которой не видно, обошли его намеренно или забыли.
+      # copilot-worker-sync — тот же сервер метрик на :8001, что у
+      # copilot-worker (длительности задач, LLM-слой здесь не ходит).
+      # copilot-executor (с 01.11.2026) — там исполняется apply по кнопке:
+      # pipeline_executor_applied_total, переходы kg_remediation_attempts.
+      values: ["sre-ai-api", "copilot-worker", "copilot-worker-sync", "copilot-executor"]
+  podMetricsEndpoints:
+  - port: metrics
+    path: /metrics
+    interval: 30s
+    honorLabels: true
+    # targetPort числом — страховка на время, пока в кластере крутятся поды
+    # старой ревизии, где порт 8001 в спеке не объявлен и имени `metrics`
+    # у них нет.
+    targetPort: 8001

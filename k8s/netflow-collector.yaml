@@ -1,0 +1,267 @@
+# Сборщик фактических сетевых связей (conntrack) для графа копилота — TICKET-19745.
+#
+# Зачем. Радиус поражения и предполётный чек Deny (TICKET-19727 «Log → Deny»)
+# хотят знать, кто к кому ДЕЙСТВИТЕЛЬНО ходит, а не только что написано в
+# env и манифестах. Дешёвого источника пар src→dst в кластере нет: Calico
+# 3.27 — без flow-логов (Goldmane/Whisker появились в 3.30), метрики felix —
+# счётчики политик без адресов. Остаётся conntrack на нодах, как в ручном
+# срезе TICKET-19727.
+#
+# Почему CronJob со своим SA, а не копилот:
+#   * exec на 58 нод из worker-а копилота — право у процесса, который читает
+#     тексты алертов и логи (prompt injection) — не даём;
+#   * pods/exec в kube-system средствами RBAC не сузить до calico-node, а
+#     exec в kube-system = exec в apiserver/etcd. Поэтому ниже
+#     ValidatingAdmissionPolicy: этому SA разрешён exec ТОЛЬКО в контейнер
+#     calico-node подов calico-node-* и ТОЛЬКО с argv ["conntrack", "-L"].
+#     Любая другая команда — отказ admission-а;
+#   * снимок подов делается в той же секунде, что и conntrack: IP
+#     завершённых Job-подов переиспользуются за минуты (ложные межсквадовые
+#     связи первого среза TICKET-19727), а граф копилота обновляется раз в
+#     15–60 мин.
+#
+# Результат — ConfigMap sre-ai/netflow-snapshot (binaryData flows.json.gz,
+# ~120 КБ на 15 тыс. связей; адресов в нём нет — только namespace/workload/
+# Service/порт). Копилот принимает его beat-задачей kg_observed_flows_sync
+# (OBSERVED_FLOWS_SYNC_ENABLED).
+#
+# Права SA netflow-collector:
+#   * kube-system: pods get/list, pods/exec create — сужено VAP ниже;
+#   * кластерно: pods/services list — снимок Running-подов и ClusterIP;
+#   * sre-ai: configmaps get/patch только netflow-snapshot, create — для
+#     первого прогона (create resourceNames не сужается).
+# Чтение политик Calico копилотом (предполётный чек) — правом из
+# k8s/base/rbac.yaml (crd.projectcalico.org get/list, PR #603), здесь его нет.
+#
+# Установка (deploy.sh файл не применяет; образ — как у executor-rbac-sync):
+#
+#   kubectl -n sre-ai create configmap netflow-collector-script \
+#     --from-file=netflow_collect.py=scripts/netflow_collect.py \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   IMG=$(kubectl -n sre-ai get deploy copilot-worker \
+#     -o jsonpath='{.spec.template.spec.containers[0].image}')
+#   sed "s|image: \"\" *# IMAGE_PLACEHOLDER.*|image: ${IMG}|" k8s/netflow-collector.yaml \
+#     | kubectl apply -f -
+#   # Проверка VAP до первого прогона (должно быть ОТКАЗАНО):
+#   kubectl -n kube-system exec <calico-node-pod> -c calico-node \
+#     --as=system:serviceaccount:sre-ai:netflow-collector -- sh -c id
+#   # Сухой прогон (сводка в лог, ConfigMap не пишется):
+#   kubectl -n sre-ai create job --from=cronjob/netflow-collector netflow-collector-manual
+#
+# Память: пик ~1,35 Gi на 58 нодах (17.12, первый прогон убит OOM при 512Mi):
+# kubectl get pods -A разбирает JSON всех подов кластера.
+#
+# Откат: `kubectl -n sre-ai patch cronjob netflow-collector -p '{"spec":{"suspend":true}}'`
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: netflow-collector
+  namespace: sre-ai
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+    app.kubernetes.io/component: netflow-collector
+automountServiceAccountToken: false
+imagePullSecrets:
+  - name: registry-secret
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: netflow-collector-exec
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: netflow-collector-exec
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+subjects:
+- kind: ServiceAccount
+  name: netflow-collector
+  namespace: sre-ai
+roleRef:
+  kind: Role
+  name: netflow-collector-exec
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: netflow-collector-read
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+rules:
+- apiGroups: [""]
+  resources: ["pods", "services"]
+  verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: netflow-collector-read
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+subjects:
+- kind: ServiceAccount
+  name: netflow-collector
+  namespace: sre-ai
+roleRef:
+  kind: ClusterRole
+  name: netflow-collector-read
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: netflow-collector-write
+  namespace: sre-ai
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["netflow-snapshot"]
+  verbs: ["get", "patch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: netflow-collector-write
+  namespace: sre-ai
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+subjects:
+- kind: ServiceAccount
+  name: netflow-collector
+  namespace: sre-ai
+roleRef:
+  kind: Role
+  name: netflow-collector-write
+  apiGroup: rbac.authorization.k8s.io
+---
+# exec этого SA — только `conntrack -L` в calico-node. Для CONNECT
+# (pods/exec) `object` — PodExecOptions: command и container.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: netflow-collector-exec-guard
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+spec:
+  failurePolicy: Fail
+  matchConditions:
+  - name: only-collector-sa
+    expression: request.userInfo.username == 'system:serviceaccount:sre-ai:netflow-collector'
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CONNECT"]
+      resources: ["pods/exec", "pods/attach", "pods/portforward"]
+  validations:
+  - expression: request.subResource == 'exec'
+    message: сборщику разрешён только exec
+  - expression: request.namespace == 'kube-system' && request.name.startsWith('calico-node-')
+    message: exec только в поды calico-node
+  - expression: has(object.container) && object.container == 'calico-node'
+    message: exec только в контейнер calico-node
+  - expression: has(object.command) && object.command == ['conntrack', '-L']
+    message: разрешена только команда conntrack -L
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: netflow-collector-exec-guard
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+spec:
+  policyName: netflow-collector-exec-guard
+  validationActions: ["Deny"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: netflow-collector
+  namespace: sre-ai
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+    app.kubernetes.io/component: netflow-collector
+spec:
+  # Раз в 3 часа, со сдвигом от часовых синков копилота.
+  schedule: "11 */3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: sre-ai-copilot
+            app.kubernetes.io/component: netflow-collector
+        spec:
+          serviceAccountName: netflow-collector
+          # Токен монтируется явно только в этот под (SA — automount false).
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: collect
+            # Образ copilot (python3 + kubectl). Пустое значение — намеренно:
+            # сырой apply без подстановки API-сервер отклонит (см. шапку).
+            image: ""  # IMAGE_PLACEHOLDER
+            imagePullPolicy: IfNotPresent
+            command: ["python3", "/opt/netflow/netflow_collect.py"]
+            env:
+            - name: NETFLOW_CONFIGMAP
+              value: netflow-snapshot
+            - name: NETFLOW_NAMESPACE
+              value: sre-ai
+            - name: NETFLOW_PARALLEL
+              value: "8"
+            # kubectl пишет кэш discovery в $HOME/.kube: корень read-only.
+            - name: HOME
+              value: /tmp
+            resources:
+              requests: {cpu: 50m, memory: 512Mi}
+              limits: {cpu: "1", memory: 2Gi}
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+            - name: script
+              mountPath: /opt/netflow
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          volumes:
+          - name: script
+            configMap:
+              name: netflow-collector-script
+          - name: tmp
+            emptyDir: {}

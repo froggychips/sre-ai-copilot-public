@@ -1,0 +1,163 @@
+# TICKET-11335 — авто-генерация Confluence-дашборда по сквадам (раз в час).
+#
+# Скрипт: scripts/squad_dashboard.py (KG через DATABASE_URL, лейблы ns через in-cluster
+# k8s API по SA, TeamCity REST, рендер storage-XHTML, PUT в Confluence).
+#
+# Все env-специфичные значения (URL'ы инстансов, email, page-id) и токены НЕ в этом
+# манифесте — они в in-cluster объектах, чтобы манифест оставался generic:
+#
+#   # 1. ConfigMap со скриптом:
+#   kubectl -n sre-ai create configmap squad-dashboard-script \
+#     --from-file=squad_dashboard.py=scripts/squad_dashboard.py \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#
+#   # 2. ConfigMap с env (НЕ секретные значения окружения):
+#   kubectl -n sre-ai create configmap squad-dashboard-env \
+#     --from-literal=TC_URL=https://<teamcity-host> \
+#     --from-literal=CONFLUENCE_BASE=https://<confluence-host>/wiki \
+#     --from-literal=CONFLUENCE_EMAIL=<atlassian-account-email> \
+#     --from-literal=CONFLUENCE_PAGE_ID=<page-id> \
+#     --from-literal=CONFLUENCE_TITLE='<page-title>' \
+#     --from-literal=WINDOW=400 \
+#     --from-literal=CH_USER=analytics \
+#     --from-literal=CH_PORT=8123 \
+#     --from-literal=SQUAD_MAPPING_URL='https://<gitlab-host>/api/v4/projects/<id>/repository/files/services%2Fsquad-mapping.yaml/raw?ref=preprod' \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   # SQUAD_MAPPING_URL — источник колонки «Reserved for» (owners/squads из infra-k8s).
+#   # Все сквады резолвятся по фолбэку clickhouse.squad-N-shared.svc.cluster.local.
+#   # (bare-ns clickhouse.squad-N.svc из mcp-tools-server-config из ns sre-ai НЕ резолвится;
+#   #  при необходимости индивидуальный override — env CH_SQUAD{N}_HOST.)
+#   # CH_USER=analytics — тот же юзер, что у mcp-tools-server.
+#
+#   # 3. Секрет с токенами (значения не в репо; --from-file без эха в shell):
+#   kubectl -n sre-ai create secret generic squad-dashboard-secrets \
+#     --from-file=tc_token=/path/tc_token \
+#     --from-file=confluence_token=/path/confluence_token \
+#     --from-file=ch_password=/path/ch_password \
+#     --from-file=gitlab_token=/path/gitlab_token \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#   # ch_password = CH_PASSWORD из secret mcp-shared-secret (ns mcp), юзер analytics
+#   # gitlab_token = project access token infra-k8s (Reporter, read_repository) — читать squad-mapping.yaml
+#
+# DATABASE_URL берётся из существующего секрета sre-ai-secrets (secretKeyRef, один ключ).
+# Образ и ConfigMap со скриптом обновляет deploy.sh вместе с Deployment-ами
+# (шаг «CronJob-ы»). Выкатка TeamCity (`kubectl set image`) этот CronJob пока
+# не знает: 18.11.2026 он работал на образе 1.0.27 при приложении 1.0.35.
+# Скрипту от образа нужны только python3 + requests + psycopg2 + pyyaml, поэтому
+# отставание не ломало его, но и не было видно.
+#
+# `image: ""` ниже — намеренно. Сырой `kubectl apply -f` этого файла API-сервер
+# отклонит («image: Required value») вместо того, чтобы молча записать в
+# CronJob невалидный образ. Применять через deploy.sh.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: squad-dashboard
+  labels:
+    app: squad-dashboard
+spec:
+  schedule: "*/5 * * * *"        # каждые 5 минут (UTC); прогон ~12с, Forbid защищает от нахлёста
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels:
+            app: squad-dashboard
+        spec:
+          serviceAccountName: sre-ai          # умеет list namespaces (лейблы ns)
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: squad-dashboard
+            # Пустое значение deploy.sh заменяет на образ целиком
+            # (registry+repo+tag) по маркеру в этой же строке; registry задаётся
+            # через IMAGE_REPO — он разный по кластерам.
+            image: ""  # IMAGE_PLACEHOLDER
+            imagePullPolicy: IfNotPresent
+            command: ["python3", "/scripts/squad_dashboard.py"]
+            securityContext:
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+            envFrom:
+            - configMapRef:
+                name: squad-dashboard-env       # TC_URL / CONFLUENCE_* / WINDOW
+            env:                                # remap lowercase secret-ключей в env-имена скрипта
+            # Из sre-ai-secrets — ОДИН ключ. До 18.11.2026 Secret подключался
+            # целиком (envFrom): Job, который каждые 5 минут ходит в Confluence,
+            # получал токены Discord, GitLab, Jira и пароль ClickHouse прода,
+            # хотя скрипт читает из него только DATABASE_URL.
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: sre-ai-secrets
+                  key: DATABASE_URL
+            - name: PEOPLE_MANIFEST_PATH        # тот же манифест людей, что у воркера
+              value: /config/people.json
+            # Какие сквады показывать. squad-50/51 выведены из оборота 24.09.2026: их нода
+            # dev-33 ушла под prod-island8 (infra-k8s squad-mapping.yaml, секция retired:);
+            # 30.09.2026 нода переименована в prod-k8.
+            - name: SQUADS
+              value: "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69"
+            - name: TC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: squad-dashboard-secrets
+                  key: tc_token
+            - name: CONFLUENCE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: squad-dashboard-secrets
+                  key: confluence_token
+            - name: CH_PASSWORD                 # пароль аналитического CH-юзера (per-squad)
+              valueFrom:
+                secretKeyRef:
+                  name: squad-dashboard-secrets
+                  key: ch_password
+            - name: SQUAD_MAPPING_TOKEN         # read_repository к infra-k8s (squad-mapping.yaml)
+              valueFrom:
+                secretKeyRef:
+                  name: squad-dashboard-secrets
+                  key: gitlab_token
+                  optional: true
+            resources:
+              limits:
+                cpu: 500m
+                memory: 256Mi
+              requests:
+                cpu: 100m
+                memory: 128Mi
+            volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+            # Тот же манифест людей, что у воркера: из него витрина берёт
+            # список сервисных учёток. Своя копия списка расходилась бы с
+            # графом ровно там, где список правят, — и claim бота перекрыл
+            # бы настоящего владельца стенда (TICKET-16030).
+            - name: people
+              mountPath: /config/people.json
+              subPath: people.json
+              readOnly: true
+          volumes:
+          - name: script
+            configMap:
+              name: squad-dashboard-script
+          # optional: без ConfigMap CronJob стартует, список берётся
+          # дефолтный — он совпадает с DEFAULT_SERVICE_ACCOUNTS графа.
+          - name: people
+            configMap:
+              name: sre-ai-copilot-people
+              optional: true

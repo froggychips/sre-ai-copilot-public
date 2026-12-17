@@ -1,0 +1,329 @@
+# RBAC для sre-ai-copilot.
+#
+# Два ServiceAccount-а, и разница между ними — вся суть файла:
+#   * sre-ai          — api, worker, beat, migrate-Job. ТОЛЬКО чтение.
+#   * sre-ai-executor — deployment copilot-executor (k8s/executor.yaml), и
+#                       больше никто. Единственный, к кому привязывается
+#                       write-роль sre-ai-remediate.
+#
+# До 24.09.2026 SA был один: write-роль, привязанная к sre-ai, доставалась
+# и api-поду, который принимает вебхуки из интернета, и worker-у, который
+# гоняет LLM по логам и тексту алертов. Теперь api и worker только кладут
+# задачу в очередь executor (EXECUTOR_DISPATCH=queue, см. app/config.py), а
+# kubectl-запись делает отдельный процесс под своим SA.
+#
+# Принципы:
+#   * ОТКАЗ default-SA: pod-ы используют явный SA с явным набором прав.
+#   * Чтение — широкое (pod/pod log/event/deployment в большинстве ns).
+#   * Запись — только то, что реально исполняет executor
+#     (app/core/execution_dsl.py): rollout restart и scale deployment-а.
+#     `--dry-run=server` для RBAC — тот же patch, поэтому и dry-run живёт в
+#     executor-е, а не в worker-е.
+#   * forbidden ns (kube-system, kube-public, kube-node-lease, chaos-mesh, mcp)
+#     не покрываются НИЧЕМ — guard в коде дополнительно блокирует, но и API
+#     уровень тоже отрезан.
+#
+# Запись выдаётся по одному namespace: правила лежат в ClusterRole
+# sre-ai-remediate (сама по себе она ничего не даёт), а право появляется только
+# там, где есть RoleBinding на неё для SA sre-ai-executor. ClusterRoleBinding
+# на эту роль не делать никогда. Привязки раздаёт
+# scripts/grant_executor_squads.sh (план / --apply / --revoke) — в git их нет:
+# стенды создаются и сносятся каждый день. Новым стендам их по расписанию
+# создаёт CronJob k8s/executor-rbac-sync.yaml (свой SA, только create). Весь файл в чужой namespace не
+# применять: 18.11.2026 в `default` нашлись Role sre-ai-read /
+# sre-ai-remediate и RoleBinding sre-ai-read — след `kubectl apply -f
+# rbac.yaml` без `-n`.
+#
+# СВЕРКА С КЛАСТЕРОМ 18–19.11.2026 (Game-кластер):
+#   * 18.11 RoleBinding на sre-ai-remediate не было НИ В ОДНОМ namespace:
+#     executor был включён флагами (EXECUTOR_ENABLED, мост), но записать в
+#     кластер не мог — `kubectl auth can-i patch deployments
+#     --as=system:serviceaccount:sre-ai:sre-ai-executor -n <любой>` → no.
+#   * 19.11 владелец кластера выдал запись в стенды: RoleBinding в каждом
+#     namespace `squad-<N>-shared` / `squad-<N>-island<M>` (98 штук). В
+#     остальных namespace — по-прежнему no. Стенд, созданный позже, привязки
+#     не получает, пока скрипт не перезапущен: deploy.sh печатает список
+#     namespace, куда executor может писать.
+#   * Namespace-ная Role sre-ai-remediate (до 19.11 лежала здесь) в кластере
+#     оставалась в `sre-ai` и `default`; на 17.12.2026 её там уже нет.
+#   * ClusterRole sre-ai-events-reader жила только в кластере — добавлена ниже.
+#   * ClusterRole/Binding sre-ai-services-reader (services + ingresses) в
+#     кластере есть, сюда НЕ перенесена: её правила целиком входят в
+#     sre-ai-deployments-reader. Кандидат на удаление из кластера.
+
+# imagePullSecrets на ОБОИХ SA: образ лежит во внутреннем реестре
+# registry.example.com, анонимный pull там — 401. До 26.09.2026 секрет стоял
+# только на sre-ai, и то руками в кластере; у sre-ai-executor его не было, и
+# релиз 1.0.20 встал: executor 1.0.19 жил на образе из кэша ноды (IfNotPresent),
+# а новый тег получил ImagePullBackOff 401.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sre-ai
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+automountServiceAccountToken: true
+imagePullSecrets:
+  - name: registry-secret
+
+---
+# SA исполнителя. Только его токен может менять кластер (через RoleBinding
+# на sre-ai-remediate в конкретных squad-* ns). Токен монтируется только в
+# под copilot-executor.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sre-ai-executor
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+automountServiceAccountToken: true
+imagePullSecrets:
+  - name: registry-secret
+
+---
+# Read-only Role на текущий namespace — применяется в любом ns, куда
+# деплоится sre-ai либо где он должен расследовать инциденты.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sre-ai-read
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "events", "services", "endpoints", "configmaps"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "statefulsets", "replicasets", "daemonsets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["pods", "nodes"]
+  verbs: ["get", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sre-ai-read
+subjects:
+- kind: ServiceAccount
+  name: sre-ai
+  # До 18.11.2026 здесь стояло `default`, и так же было в кластере: binding
+  # указывал на несуществующий SA default/sre-ai и не давал ничего. Всё, что
+  # есть в Role sre-ai-read сверх кластерных ролей — pods/log, configmaps,
+  # metrics.k8s.io, — у SA sre-ai в собственном namespace не работало
+  # (`can-i get pods --subresource=log -n sre-ai` → no). При деплое в другой
+  # namespace — поменять здесь и в ClusterRoleBinding-ах ниже.
+  namespace: sre-ai
+roleRef:
+  kind: Role
+  name: sre-ai-read
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# Правила записи. ClusterRole — чтобы не плодить копию Role в каждом стенде;
+# право появляется только через RoleBinding в конкретном namespace и ТОЛЬКО
+# для SA sre-ai-executor. Не делать ClusterRoleBinding — иначе обходим
+# principle of least privilege.
+#
+# `patch deployments` RBAC-ом не сузить до «рестарт и число реплик»: он же
+# позволяет менять образ и env. Сдерживает это код (playbook, policy,
+# одобрение человеком); сузить на уровне кластера может только
+# ValidatingAdmissionPolicy на этот SA.
+#
+# Состав — ровно то, что умеет execution_dsl: `rollout restart` (patch
+# deployment) и `scale` (patch/update deployments/scale); get/list — для
+# `--current-replicas` и снимков verification. Прежние `delete pods` и
+# `create pods/exec` сняты 24.09.2026: ни один путь кода их не вызывал, а
+# exec под write-SA — это произвольная команда в любом контейнере ns.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sre-ai-remediate
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments", "deployments/scale"]
+  verbs: ["get", "list", "patch", "update"]
+
+---
+# Пример write-binding в squad-* namespace — ровно то, что создаёт
+# scripts/grant_executor_squads.sh. Через deploy.sh не применяется.
+# Subject — ТОЛЬКО sre-ai-executor: bind на sre-ai вернул бы write-права
+# api-поду.
+# apiVersion: rbac.authorization.k8s.io/v1
+# kind: RoleBinding
+# metadata:
+#   name: sre-ai-remediate
+#   namespace: squad-foo
+# subjects:
+# - kind: ServiceAccount
+#   name: sre-ai-executor
+#   namespace: sre-ai
+# roleRef:
+#   kind: ClusterRole
+#   name: sre-ai-remediate
+#   apiGroup: rbac.authorization.k8s.io
+
+---
+# ClusterRole: read-only на deployments / services / ingresses cluster-wide.
+# Нужен kg_sync (hourly Celery beat) для построения ServiceEdge-графа +
+# Wave 7 / G1.3 declarative parser kg_topology_resources_sync (каждые 15 мин),
+# который читает Service.spec.selector и Ingress.spec.rules cluster-wide
+# и строит edges `serves_traffic` / `routes_to`.
+# Только get/list/watch — write не затронут (write-Role остаётся namespace-scoped).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sre-ai-deployments-reader
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+rules:
+- apiGroups: ["apps"]
+  # statefulsets/daemonsets ОБЯЗАТЕЛЬНЫ для ребра serves_traffic: без них
+  # Service, за которым стоит БД, не матчится ни на один workload — замер
+  # 08.08.2026 дал 2231 промах за тик синка, и это ровно все *-db /
+  # *-postgresql / clickhouse. Права добавлены в кластер патчем в тот же день;
+  # здесь фиксируем, чтобы манифест не разъезжался с реальностью.
+  resources: ["deployments", "statefulsets", "daemonsets"]
+  verbs: ["get", "list", "watch"]
+# CNPG: поды кластера создаёт оператор из Cluster CR, и без чтения этого
+# ресурса Service `*-cnpg-rw` не матчится ни на один workload. Замер
+# 17.09.2026: живой primary config-worker-db-cnpg не был представлен в графе
+# вообще, а оставленный для отката StatefulSet — был.
+#
+# Права здесь ОБЯЗАТЕЛЬНЫ именно потому, что их отсутствие не видно:
+# `_kubectl_get_all` превращает Forbidden в пустой список, то есть синк не
+# упадёт и не залогирует ошибку — он просто никогда не найдёт ни одного
+# кластера, и фикс топологии молча не заработает.
+- apiGroups: ["postgresql.cnpg.io"]
+  resources: ["clusters"]
+  verbs: ["get", "list", "watch"]
+# `namespaces` cluster-wide list — auto-discovery non-system ns в
+# kg_sync.discover_namespaces() и drift_cleanup.fetch_live_namespaces().
+# Regression от 2026-05-24: при apply нового ClusterRole было утрачено это
+# правило (старая версия имела `["deployments","namespaces"]`).
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list", "watch"]
+# Wave 7 / G1.3: declarative Service + Ingress parser.
+# Services: spec.selector → match на Deployment pod-template labels.
+# Ingresses: spec.rules[].http.paths[].backend.service.name → backend match.
+# Без cluster-wide прав парсер пришлось бы скакать per-namespace, что
+# создаёт N kubectl-вызовов и не покрывает ns без RoleBinding.
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["ingresses"]
+  verbs: ["get", "list", "watch"]
+# KG Coverage #1: k8s Job + CronJob → kg_k8s_jobs. Cluster-wide read
+# нужен для backup-CronJob'ов в `*-shared` ns + alembic-Job'ов в ns
+# деплоя. pods (cluster-wide) — для resolve last_pod_exit_code у Failed
+# Job'ов (label-selector job-name=<name>).
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["get", "list", "watch"]
+# KG Coverage #2 (storage signals): k8s_storage_sync читает PVC + PV
+# cluster-wide + scan pods для uses_volume edges. ReplicaSets нужны для
+# resolution Pod → Deployment owner-chain. Только get/list/watch.
+# pods объединены с #1 ниже одним правилом.
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims", "persistentvolumes", "pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["replicasets"]
+  verbs: ["get", "list", "watch"]
+# Endpoints (15.08.2026) — точный ответ на «какие поды реально стоят за этим
+# Service». Без них `serves_traffic` достраивается по совпадению имён, а
+# «Service объявлен, за ним пусто» не видно вовсе: замер дал 83 таких Service,
+# и ни один не был headless или ExternalName — то есть все 83 аномальны.
+#
+# NB: namespace-scoped Role `sre-ai-read` выше тоже перечисляет endpoints, но
+# действует ТОЛЬКО в namespace копилота. До этого правила `can-i get endpoints`
+# отвечал `yes` в `sre-ai` и `no` во всех остальных — легко принять за
+# «доступ есть».
+- apiGroups: [""]
+  resources: ["endpoints"]
+  verbs: ["get", "list", "watch"]
+# NetworkPolicies (15.08.2026) — объявленные связи «кто с кем говорит».
+# Масштаб честный: из 775 политик кластера только 55 несут peer-селекторы и
+# дают ~638 рёбер (3% графа). Ценность не в объёме, а в классе: это
+# declared_k8s, которых в графе всего 44.6%.
+#
+# Осторожно с обратным выводом: 1441 правило — «разрешить всем», а под, не
+# покрытый ни одной политикой, в k8s разрешён везде. Поэтому «путь запрещён»
+# из отсутствия правила НЕ следует.
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["get", "list", "watch"]
+# Calico-политики (17.12.2026, TICKET-19727): kg_netpol_sync пишет их правки в
+# граф (kg_netpol_changes) для гипотезы «соединения режет сетевая политика».
+# GlobalNetworkPolicy — кластерный ресурс, поэтому только здесь. Только
+# get/list: синк делает лёгкий list раз в 10 минут, watch ему не нужен.
+# Без этого правила синк получает Forbidden и пропускает вид (k8s
+# NetworkPolicy при этом продолжают синкаться).
+- apiGroups: ["crd.projectcalico.org"]
+  resources: ["globalnetworkpolicies", "networkpolicies"]
+  verbs: ["get", "list"]
+# Ноды (30.09.2026): kg_nodes_sync читает метки topology.kubernetes.io/zone
+# и region и адреса нод — по ним сверяются точки входа трафика (IP
+# LoadBalancer-а = адрес ноды). Раньше ноды были доступны только через
+# metrics.k8s.io, а core `nodes` — нет: `kubectl get nodes` получал Forbidden.
+# Ресурс cluster-scoped, поэтому только здесь, в ClusterRole.
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sre-ai-deployments-reader
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+subjects:
+- kind: ServiceAccount
+  name: sre-ai
+  namespace: sre-ai   # namespace куда деплоится app; поменять через kustomize-overlay
+# Executor-у чтение нужно для своей же работы: `--current-replicas` у scale,
+# снимок цели до/после записи (app/remediation/verification.py), резолв
+# target-а. Чтение без записи — то же, что у sre-ai.
+- kind: ServiceAccount
+  name: sre-ai-executor
+  namespace: sre-ai
+roleRef:
+  kind: ClusterRole
+  name: sre-ai-deployments-reader
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# События cluster-wide: k8s_events_sync (`kubectl get events -n NS`) читает
+# Warning-события во всех namespace графа, а Role sre-ai-read действует
+# только в namespace копилота. Роль жила в кластере с 16.05.2026 без манифеста;
+# 18.11.2026 перенесена сюда как есть. Только чтение.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sre-ai-events-reader
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+rules:
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sre-ai-events-reader
+  labels:
+    app.kubernetes.io/part-of: sre-ai-copilot
+subjects:
+- kind: ServiceAccount
+  name: sre-ai
+  namespace: sre-ai
+roleRef:
+  kind: ClusterRole
+  name: sre-ai-events-reader
+  apiGroup: rbac.authorization.k8s.io

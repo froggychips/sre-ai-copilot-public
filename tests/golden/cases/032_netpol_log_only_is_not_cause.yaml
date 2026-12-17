@@ -1,0 +1,57 @@
+id: 032_netpol_log_only_is_not_cause
+title: таймаут при свежей Log-only политике — наблюдение, а не причина
+source: synthetic     # TICKET-19727 этап 1: GNP в режиме Log, трафик не режется
+llm: false
+incident:
+  incident_id: golden-032
+  severity: warning
+  status: firing
+  summary: Pod api-7f9c-q2w8e crash-looping in squad-12-shared
+  description: CrashLoopBackOff
+  namespace: squad-12-shared
+  labels:
+    alertname: KubePodCrashLooping
+    severity: warning
+    namespace: squad-12-shared
+    pod: api-7f9c-q2w8e
+    service: api
+  annotations:
+    description: CrashLoopBackOff
+  starts_at: "2026-12-17T06:00:00Z"
+  ends_at: null
+  generator_url: null
+  raw: {}
+context:
+  incident_starts_at: "2026-12-17T06:00:00Z"
+  logs_summary: |
+    HttpRequestException: The operation was canceled — i/o timeout
+  netpol_window_min: 120
+  netpol_namespaces: [squad-12-shared]
+  netpol_changes:
+    - ts: "2026-12-17T05:06:18+00:00"
+      kind: GlobalNetworkPolicy
+      namespace: ""
+      name: ticket-19727-squad-egress-observe
+      change: created
+      effect: log_only
+      order: 98
+      actions: [Log]
+      new_namespace: false
+      summary:
+        kind: GlobalNetworkPolicy
+        namespace: ""
+        name: ticket-19727-squad-egress-observe
+        order: 98
+        types: [Egress]
+        actions: [Log]
+        has_deny: false
+        log_only: true
+        ns_selector: "projectcalico.org/name starts with 'squad-'"
+        rules:
+          - dir: egress
+            action: Log
+            peer:
+              ns_selector: "projectcalico.org/name starts with 'preprod-'"
+expect:
+  facts:
+    network_policy: false

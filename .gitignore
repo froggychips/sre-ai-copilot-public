@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.venv
+venv/
+ENV/
+dist/
+build/
+.DS_Store
+*.log
+e2e-local.db
+sre_copilot.db
+docs/kg-presentation.html
+# k8s/base/secrets.yaml прямо инструктирует создать secrets.local.yaml с
+# боевыми ключами и обещает, что он в .gitignore — выполняем обещание.
+secrets.local.yaml
+
+# Рабочие деревья агентов — вложенные git-репозитории, в истории им не место.
+# 15.08.2026 они уехали в релизный коммит через `git add -A`.
+.claude/worktrees/
+.coverage
+coverage.xml
