@@ -436,4 +436,4 @@ selector'ом, orphan «улучшился» с 72.5% до 42.0% — при то
 
 ## Куда сообщать об ошибках?
 
-[GitHub Issues](https://github.com/froggychips/sre-ai-copilot/issues) или Telegram [@froggychips](https://t.me/froggychips).
+[GitHub Issues](https://github.com/froggychips/sre-ai-copilot-public/issues) или Telegram [@froggychips](https://t.me/froggychips).

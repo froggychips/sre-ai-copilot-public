@@ -384,7 +384,7 @@ On the Job's owner, not on `vm-kube-state-metrics`. The `service` label of kube 
 
 ## Where do I report a bug?
 
-[GitHub Issues](https://github.com/froggychips/sre-ai-copilot/issues) or Telegram [@froggychips](https://t.me/froggychips).
+[GitHub Issues](https://github.com/froggychips/sre-ai-copilot-public/issues) or Telegram [@froggychips](https://t.me/froggychips).
 
 
 ## Why are there two nodes with the same name in the graph?

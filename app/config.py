@@ -829,7 +829,7 @@ class Settings(BaseSettings):
     # алерта; префикс используется, только если алерт её не несёт и для
     # alertname есть якорь существующего раздела docs/RUNBOOK.md.
     RUNBOOK_URL_PREFIX: str = Field(
-        "https://github.com/froggychips/sre-ai-copilot/blob/master/docs/RUNBOOK.md",
+        "https://github.com/froggychips/sre-ai-copilot-public/blob/master/docs/RUNBOOK.md",
         description="Base URL префикс для runbook ссылок в embed (без trailing #anchor).",
     )
     # TC_URL_PREFIX — base TeamCity URL для кликабельных Build-ссылок в
